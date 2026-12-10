@@ -2,9 +2,15 @@
 
 轻量原生 macOS 菜单栏托盘收纳盒——**无需屏幕录制权限**，**已通过 Apple 官方公证**，支持 Apple Silicon & Intel。
 
-https://github.com/QAQmmttyyy/TrayBox/releases/download/v0.2.0/TrayBox-demo.mp4
+<p align="center">
+  <a href="https://github.com/QAQmmttyyy/TrayBox/releases/download/v0.2.0/TrayBox-demo.mp4">
+    <img src="docs/video-poster.png" alt="点击观看 TrayBox 1080p 60fps 完整演示视频（26s）" width="800" />
+  </a>
+</p>
 
-> 如当前阅读器未直接内联播放视频，也可点击上方链接观看 1080p 60fps 完整功能演示（26 秒），或直接查看 [仓库内视频文件](docs/TrayBox-demo.mp4)。
+<p align="center">
+  <sub>▲ 点击封面观看 <b>1080p · 60fps 完整产品演示视频（26 秒）</b>（或查看仓库内 <a href="docs/TrayBox-demo.mp4"><code>docs/TrayBox-demo.mp4</code></a>）</sub>
+</p>
 
 ## 为什么做 TrayBox？
 
