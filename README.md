@@ -1,10 +1,10 @@
 # TrayBox
 
-轻量原生 macOS 菜单栏托盘收纳盒——专为刘海屏 Mac 打造，**无需屏幕录制权限**，**已通过 Apple 官方公证**。
+轻量原生 macOS 菜单栏托盘收纳盒——**无需屏幕录制权限**，**已通过 Apple 官方公证**，支持 Apple Silicon & Intel。
 
-<p align="center">
-  <img src="docs/demo.gif" alt="TrayBox Demo Walkthrough" width="760" />
-</p>
+https://github.com/QAQmmttyyy/TrayBox/releases/download/v0.2.0/TrayBox-demo.mp4
+
+> 如当前阅读器未直接内联播放视频，也可点击上方链接观看 1080p 60fps 完整功能演示（26 秒），或直接查看 [仓库内视频文件](docs/TrayBox-demo.mp4)。
 
 ## 为什么做 TrayBox？
 
