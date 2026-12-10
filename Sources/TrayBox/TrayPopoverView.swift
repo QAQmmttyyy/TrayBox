@@ -9,10 +9,43 @@ final class TrayViewModel: ObservableObject {
     )
     @Published var launchAtLogin: Bool = LaunchAtLogin.isEnabled
     @Published var showSystemItems: Bool = false
+    @Published var searchText: String = ""
+    @Published var selectedItemID: String?
+    @Published var focusSearchNonce: Int = 0
+
+    var trimmedQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var filteredItems: [TrayItem] {
+        let q = trimmedQuery.lowercased()
+        guard !q.isEmpty else { return [] }
+        return scanResult.items.filter { item in
+            item.displayName.lowercased().contains(q)
+            || (item.subtitle?.lowercased().contains(q) ?? false)
+            || (item.badgeText?.lowercased().contains(q) ?? false)
+        }
+    }
+
+    var navigableItems: [TrayItem] {
+        if !trimmedQuery.isEmpty {
+            return filteredItems
+        }
+        return scanResult.hiddenItems
+            + scanResult.visibleThirdPartyItems
+            + (showSystemItems ? scanResult.visibleSystemItems : [])
+    }
 
     func refresh() {
         scanResult = TrayScanner.shared.scan()
         launchAtLogin = LaunchAtLogin.isEnabled
+    }
+
+    func prepareForOpen() {
+        searchText = ""
+        selectedItemID = nil
+        refresh()
+        focusSearchNonce += 1
     }
 
     func toggleLaunchAtLogin(_ enabled: Bool) {
@@ -94,6 +127,14 @@ private enum TrayPalette {
         light: NSColor(srgbRed: 0.82, green: 0.40, blue: 0.04, alpha: 0.65),
         dark: NSColor(srgbRed: 0.99, green: 0.72, blue: 0.35, alpha: 0.68)
     )
+    static let selectedBorder = adaptive(
+        light: NSColor(srgbRed: 0.0, green: 0.45, blue: 0.98, alpha: 0.85),
+        dark: NSColor(srgbRed: 0.36, green: 0.70, blue: 1.0, alpha: 0.88)
+    )
+    static let searchFieldFill = adaptive(
+        light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.88),
+        dark: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.08)
+    )
 }
 
 struct TrayPopoverView: View {
@@ -102,8 +143,10 @@ struct TrayPopoverView: View {
     let onActivateApp: (TrayItem) -> Void
     let onPinToVisible: (TrayItem) -> Void
     let onRequestAccessibility: () -> Void
+    let onClosePopover: () -> Void
     let onQuit: () -> Void
 
+    @FocusState private var isSearchFocused: Bool
     @State private var isRefreshHovered = false
     @State private var isSystemHeaderHovered = false
     @State private var isQuitHovered = false
@@ -114,6 +157,11 @@ struct TrayPopoverView: View {
     ]
 
     private var estimatedScrollHeight: CGFloat {
+        if !viewModel.trimmedQuery.isEmpty {
+            let matchRows = max(1, (viewModel.filteredItems.count + 1) / 2)
+            return min(max(CGFloat(matchRows) * 54 + 54, 150), 520)
+        }
+
         var h: CGFloat = 24
         if !viewModel.scanResult.isAccessibilityTrusted {
             h += 116
@@ -136,26 +184,42 @@ struct TrayPopoverView: View {
                 }
             }
         }
-        return min(max(h, 220), 640)
+        return min(max(h, 220), 600)
+    }
+
+    private var activeSelectedID: String? {
+        if let id = viewModel.selectedItemID,
+           viewModel.navigableItems.contains(where: { $0.id == id }) {
+            return id
+        }
+        if !viewModel.trimmedQuery.isEmpty {
+            return viewModel.filteredItems.first?.id
+        }
+        return nil
     }
 
     var body: some View {
         VStack(spacing: 0) {
             headerView
+            searchBarView
             Divider()
 
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if !viewModel.scanResult.isAccessibilityTrusted {
-                            accessibilityBanner
-                        }
+                        if !viewModel.trimmedQuery.isEmpty {
+                            searchResultsSection
+                        } else {
+                            if !viewModel.scanResult.isAccessibilityTrusted {
+                                accessibilityBanner
+                            }
 
-                        hiddenSection
-                        visibleThirdPartySection
+                            hiddenSection
+                            visibleThirdPartySection
 
-                        if viewModel.scanResult.totalSystemCount > 0 {
-                            systemItemsSection
+                            if viewModel.scanResult.totalSystemCount > 0 {
+                                systemItemsSection
+                            }
                         }
 
                         Color.clear
@@ -174,6 +238,13 @@ struct TrayPopoverView: View {
                         }
                     }
                 }
+                .onChange(of: viewModel.selectedItemID) { _, newID in
+                    if let newID {
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            proxy.scrollTo(newID, anchor: .center)
+                        }
+                    }
+                }
             }
 
             Divider()
@@ -181,6 +252,68 @@ struct TrayPopoverView: View {
         }
         .frame(width: 356)
         .background(TrayPalette.panelBackdrop)
+        .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                isSearchFocused = true
+            }
+        }
+        .onChange(of: viewModel.focusSearchNonce) { _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                isSearchFocused = true
+            }
+        }
+        .onChange(of: viewModel.searchText) { _, newValue in
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                viewModel.selectedItemID = nil
+            } else {
+                viewModel.selectedItemID = viewModel.filteredItems.first?.id
+            }
+        }
+        .onKeyPress(.downArrow) {
+            moveSelection(delta: 2)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            moveSelection(delta: -2)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            moveSelection(delta: 1)
+            return .handled
+        }
+        .onKeyPress(.leftArrow) {
+            moveSelection(delta: -1)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            if !viewModel.searchText.isEmpty {
+                viewModel.searchText = ""
+                return .handled
+            }
+            onClosePopover()
+            return .handled
+        }
+    }
+
+    private func moveSelection(delta: Int) {
+        let items = viewModel.navigableItems
+        guard !items.isEmpty else { return }
+        guard let currentID = activeSelectedID,
+              let idx = items.firstIndex(where: { $0.id == currentID }) else {
+            viewModel.selectedItemID = delta >= 0 ? items.first?.id : items.last?.id
+            return
+        }
+        let nextIdx = min(max(idx + delta, 0), items.count - 1)
+        viewModel.selectedItemID = items[nextIdx].id
+    }
+
+    private func triggerSelectedItem() {
+        let items = viewModel.navigableItems
+        if let id = activeSelectedID, let match = items.first(where: { $0.id == id }) {
+            onTriggerItem(match)
+        } else if let first = items.first, !viewModel.trimmedQuery.isEmpty {
+            onTriggerItem(first)
+        }
     }
 
     // MARK: - Subviews
@@ -257,6 +390,75 @@ struct TrayPopoverView: View {
         .padding(.vertical, 9)
     }
 
+    private var searchBarView: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+
+            TextField("快速搜索托盘应用… (回车触发)", text: $viewModel.searchText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .focused($isSearchFocused)
+                .onSubmit {
+                    triggerSelectedItem()
+                }
+
+            if !viewModel.searchText.isEmpty {
+                Button {
+                    viewModel.searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(TrayPalette.searchFieldFill)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(TrayPalette.cardBorder, lineWidth: 1)
+                )
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    private var searchResultsSection: some View {
+        let matches = viewModel.filteredItems
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("搜索结果（\(matches.count)）")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            if matches.isEmpty {
+                Text("未找到匹配的托盘图标")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            } else {
+                LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
+                    ForEach(matches) { item in
+                        TrayItemCard(
+                            item: item,
+                            highlighted: item.isHidden,
+                            selected: activeSelectedID == item.id,
+                            onTap: { onTriggerItem(item) },
+                            onActivate: { onActivateApp(item) },
+                            onPinToVisible: item.isHidden && !item.isSystemItem ? { onPinToVisible(item) } : nil
+                        )
+                        .id(item.id)
+                    }
+                }
+            }
+        }
+    }
+
     private var accessibilityBanner: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .top, spacing: 8) {
@@ -322,10 +524,12 @@ struct TrayPopoverView: View {
                         TrayItemCard(
                             item: item,
                             highlighted: true,
+                            selected: activeSelectedID == item.id,
                             onTap: { onTriggerItem(item) },
                             onActivate: { onActivateApp(item) },
                             onPinToVisible: { onPinToVisible(item) }
                         )
+                        .id(item.id)
                     }
                 }
             }
@@ -349,10 +553,12 @@ struct TrayPopoverView: View {
                         TrayItemCard(
                             item: item,
                             highlighted: false,
+                            selected: activeSelectedID == item.id,
                             onTap: { onTriggerItem(item) },
                             onActivate: { onActivateApp(item) },
                             onPinToVisible: nil
                         )
+                        .id(item.id)
                     }
                 }
             }
@@ -407,10 +613,12 @@ struct TrayPopoverView: View {
                             TrayItemCard(
                                 item: item,
                                 highlighted: false,
+                                selected: activeSelectedID == item.id,
                                 onTap: { onTriggerItem(item) },
                                 onActivate: { onActivateApp(item) },
                                 onPinToVisible: nil
                             )
+                            .id(item.id)
                         }
                     }
                 }
@@ -474,6 +682,7 @@ struct TrayPopoverView: View {
 private struct TrayItemCard: View {
     let item: TrayItem
     let highlighted: Bool
+    var selected: Bool = false
     let onTap: () -> Void
     let onActivate: () -> Void
     let onPinToVisible: (() -> Void)?
@@ -566,10 +775,12 @@ private struct TrayItemCard: View {
     private var cardBorder: some View {
         RoundedRectangle(cornerRadius: 8, style: .continuous)
             .strokeBorder(
-                highlighted
-                    ? (isHovered ? TrayPalette.hiddenCardHoverBorder : TrayPalette.hiddenCardBorder)
-                    : (isHovered ? TrayPalette.cardHoverBorder : TrayPalette.cardBorder),
-                lineWidth: 1
+                selected
+                    ? TrayPalette.selectedBorder
+                    : (highlighted
+                        ? (isHovered ? TrayPalette.hiddenCardHoverBorder : TrayPalette.hiddenCardBorder)
+                        : (isHovered ? TrayPalette.cardHoverBorder : TrayPalette.cardBorder)),
+                lineWidth: selected ? 1.6 : 1
             )
     }
 }

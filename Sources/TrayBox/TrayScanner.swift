@@ -288,6 +288,7 @@ final class TrayScanner {
                 return
             }
 
+            let notchRightX = self.mainScreenNotchRightEdgeX()
             // Pick a visible anchor near the right side of the menu bar (prefer rightmost visible third-party item)
             let visibleCandidates = allWindows.filter {
                 $0.isOnScreen && $0.windowID != sourceWin.windowID && !self.systemOwnerNames.contains($0.ownerName)
@@ -297,8 +298,11 @@ final class TrayScanner {
             if let rightmostThirdParty = visibleCandidates.last {
                 anchorWin = rightmostThirdParty
                 dropEdge = .rightOf
-            } else if let anyVisible = allWindows.last(where: { $0.isOnScreen && $0.windowID != sourceWin.windowID }) {
-                anchorWin = anyVisible
+            } else if let leftmostVisible = allWindows.first(where: {
+                $0.isOnScreen && $0.windowID != sourceWin.windowID && ($0.frame.minX >= notchRightX || notchRightX == 0)
+            }) {
+                // Never drop past pinned right-edge system items (Clock / Control Center); insert just before the leftmost visible one
+                anchorWin = leftmostVisible
                 dropEdge = .leftOf
             } else {
                 anchorWin = nil

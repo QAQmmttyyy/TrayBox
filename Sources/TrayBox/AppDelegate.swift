@@ -90,6 +90,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             onRequestAccessibility: { [weak self] in
                 self?.openAccessibilitySettings()
             },
+            onClosePopover: { [weak self] in
+                self?.closePopover()
+            },
             onQuit: {
                 NSApp.terminate(nil)
             }
@@ -124,7 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown {
             closePopover()
         } else {
-            viewModel.refresh()
+            viewModel.prepareForOpen()
             applyStatusButtonAppearance(hiddenCount: viewModel.scanResult.hiddenItems.count)
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
