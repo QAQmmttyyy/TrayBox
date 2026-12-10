@@ -2,7 +2,7 @@
 
 轻量原生 macOS 菜单栏托盘收纳盒——**无需屏幕录制权限**，**已通过 Apple 官方公证**，支持 Apple Silicon & Intel。
 
-https://github.com/user-attachments/assets/50eda47c-bdf1-4a50-a7ae-92d14466aa45
+https://github.com/user-attachments/assets/f13abfaa-e4ee-457a-b2d1-9b4bec684991
 
 ## 为什么做 TrayBox？
 
@@ -65,3 +65,5 @@ cd TrayBox
 ## 开源协议
 
 [MIT License](LICENSE)
+
+<sub>Demo BGM: "Getting it Done" by Kevin MacLeod (incompetech.com), licensed under [Creative Commons: By Attribution 4.0](https://creativecommons.org/licenses/by/4.0/).</sub>
