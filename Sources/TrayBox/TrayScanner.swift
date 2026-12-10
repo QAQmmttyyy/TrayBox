@@ -227,49 +227,274 @@ final class TrayScanner {
         }
     }
 
-    /// Look up the item's live CG status-bar window bounds and on-screen status.
-    func liveStatusWindow(for item: TrayItem) -> (frame: CGRect, isOnScreen: Bool)? {
+    enum TeleportEdge {
+        case leftOf
+        case rightOf
+    }
+
+    struct TeleportReturnContext {
+        let movedWindowID: CGWindowID
+        let movedPID: pid_t
+        let anchorWindowID: CGWindowID
+        let edge: TeleportEdge
+    }
+
+    private let windowIDField = CGEventField(rawValue: 0x33)!
+
+    /// Look up the item's live CG status-bar window ID, bounds, and on-screen status.
+    func liveStatusWindow(for item: TrayItem) -> (windowID: CGWindowID, frame: CGRect, isOnScreen: Bool)? {
         let windows = fetchStatusWindows().filter { $0.pid == item.pid }
         if item.windowID != 0, let exact = windows.first(where: { $0.windowID == item.windowID }) {
-            return (exact.frame, exact.isOnScreen)
+            return (exact.windowID, exact.frame, exact.isOnScreen)
         }
         if let closest = windows.min(by: { abs($0.frame.minX - item.xPosition) < abs($1.frame.minX - item.xPosition) }) {
-            return (closest.frame, closest.isOnScreen)
+            return (closest.windowID, closest.frame, closest.isOnScreen)
         }
         return nil
     }
 
-    /// Send a real left mouse click at a visible status-bar point (for dynamic mouseDown: apps like Tauri/Electron).
-    func syntheticLeftClick(at point: CGPoint, restoreCursor: Bool = true) {
+    /// Look up any status-bar window (including TrayBox itself if needed) by windowID.
+    private func liveStatusWindow(byWindowID wid: CGWindowID) -> RawStatusWindow? {
+        guard let rawList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for entry in rawList {
+            guard let id = entry[kCGWindowNumber as String] as? Int, CGWindowID(id) == wid else { continue }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+                  let frame = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
+            return RawStatusWindow(
+                windowID: wid,
+                pid: entry[kCGWindowOwnerPID as String] as? pid_t ?? 0,
+                ownerName: entry[kCGWindowOwnerName as String] as? String ?? "",
+                frame: frame,
+                isOnScreen: entry[kCGWindowIsOnscreen as String] as? Bool ?? false
+            )
+        }
+        return nil
+    }
+
+    /// Teleport ANY hidden status bar item (even the 20th hidden icon behind the notch!)
+    /// directly to the visible right side of the menu bar using macOS WindowServer Cmd-Drag events
+    /// (Session tap + PID dual-post). Returns a context to restore its exact original slot later.
+    func teleportToVisibleRight(
+        item: TrayItem,
+        completion: @escaping (TeleportReturnContext?, (windowID: CGWindowID, frame: CGRect, isOnScreen: Bool)?) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let allWindows = self.fetchStatusWindows().sorted { $0.frame.minX < $1.frame.minX }
+            guard let sourceWin = allWindows.first(where: { $0.windowID == item.windowID })
+                    ?? allWindows.first(where: { $0.pid == item.pid }) else {
+                DispatchQueue.main.async { completion(nil, nil) }
+                return
+            }
+
+            // Pick a visible anchor near the right side of the menu bar (prefer rightmost visible third-party item)
+            let visibleCandidates = allWindows.filter {
+                $0.isOnScreen && $0.windowID != sourceWin.windowID && !self.systemOwnerNames.contains($0.ownerName)
+            }
+            let anchorWin: RawStatusWindow?
+            let dropEdge: TeleportEdge
+            if let rightmostThirdParty = visibleCandidates.last {
+                anchorWin = rightmostThirdParty
+                dropEdge = .rightOf
+            } else if let anyVisible = allWindows.last(where: { $0.isOnScreen && $0.windowID != sourceWin.windowID }) {
+                anchorWin = anyVisible
+                dropEdge = .leftOf
+            } else {
+                anchorWin = nil
+                dropEdge = .rightOf
+            }
+
+            guard let targetAnchor = anchorWin else {
+                DispatchQueue.main.async { completion(nil, (sourceWin.windowID, sourceWin.frame, sourceWin.isOnScreen)) }
+                return
+            }
+
+            // Record neighbor so we can return the icon to its exact original position afterward
+            var returnCtx: TeleportReturnContext?
+            if let idx = allWindows.firstIndex(where: { $0.windowID == sourceWin.windowID }) {
+                if idx + 1 < allWindows.count {
+                    returnCtx = TeleportReturnContext(
+                        movedWindowID: sourceWin.windowID,
+                        movedPID: sourceWin.pid,
+                        anchorWindowID: allWindows[idx + 1].windowID,
+                        edge: .leftOf
+                    )
+                } else if idx - 1 >= 0 {
+                    returnCtx = TeleportReturnContext(
+                        movedWindowID: sourceWin.windowID,
+                        movedPID: sourceWin.pid,
+                        anchorWindowID: allWindows[idx - 1].windowID,
+                        edge: .rightOf
+                    )
+                }
+            }
+
+            let savedCursor = CGEvent(source: nil)?.location
+            self.performMenuBarMove(
+                sourceWID: sourceWin.windowID,
+                sourcePID: sourceWin.pid,
+                anchorWID: targetAnchor.windowID,
+                anchorFrame: targetAnchor.frame,
+                edge: dropEdge
+            )
+
+            // Wait up to 300ms for macOS to finish sliding the item on-screen
+            var latest: (windowID: CGWindowID, frame: CGRect, isOnScreen: Bool)?
+            for _ in 0..<15 {
+                usleep(20_000)
+                if let w = self.liveStatusWindow(byWindowID: sourceWin.windowID), w.isOnScreen {
+                    latest = (w.windowID, w.frame, true)
+                    break
+                }
+            }
+            if latest == nil, let w = self.liveStatusWindow(byWindowID: sourceWin.windowID) {
+                latest = (w.windowID, w.frame, w.isOnScreen)
+            }
+
+            if let saved = savedCursor {
+                CGWarpMouseCursorPosition(saved)
+            }
+
+            DispatchQueue.main.async {
+                completion(returnCtx, latest)
+            }
+        }
+    }
+
+    /// Teleport a previously moved item right back to its original neighbor slot.
+    func restoreTeleportedItem(_ ctx: TeleportReturnContext, completion: (() -> Void)? = nil) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let savedCursor = CGEvent(source: nil)?.location
+            if let anchor = self.liveStatusWindow(byWindowID: ctx.anchorWindowID) {
+                self.performMenuBarMove(
+                    sourceWID: ctx.movedWindowID,
+                    sourcePID: ctx.movedPID,
+                    anchorWID: anchor.windowID,
+                    anchorFrame: anchor.frame,
+                    edge: ctx.edge
+                )
+                usleep(120_000)
+            }
+            if let saved = savedCursor {
+                CGWarpMouseCursorPosition(saved)
+            }
+            DispatchQueue.main.async {
+                completion?()
+            }
+        }
+    }
+
+    private func performMenuBarMove(
+        sourceWID: CGWindowID,
+        sourcePID: pid_t,
+        anchorWID: CGWindowID,
+        anchorFrame: CGRect,
+        edge: TeleportEdge
+    ) {
+        guard let source = CGEventSource(stateID: .hidSystemState) else { return }
+        let endX = (edge == .rightOf) ? anchorFrame.maxX : anchorFrame.minX
+        let endPt = CGPoint(x: endX, y: anchorFrame.midY)
+
+        guard let down = makeMenuBarCGEvent(
+            type: .leftMouseDown,
+            flags: .maskCommand,
+            location: CGPoint(x: 20_000, y: 20_000),
+            targetWID: sourceWID,
+            ownerPID: sourcePID,
+            source: source
+        ),
+        let up = makeMenuBarCGEvent(
+            type: .leftMouseUp,
+            flags: [],
+            location: endPt,
+            targetWID: anchorWID,
+            ownerPID: sourcePID,
+            source: source
+        ) else { return }
+
+        postDual(down, pid: sourcePID)
+        usleep(50_000)
+        postDual(up, pid: sourcePID)
+    }
+
+    private func makeMenuBarCGEvent(
+        type: CGEventType,
+        flags: CGEventFlags,
+        location: CGPoint,
+        targetWID: CGWindowID,
+        ownerPID: pid_t,
+        source: CGEventSource
+    ) -> CGEvent? {
+        guard let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: location, mouseButton: .left) else {
+            return nil
+        }
+        ev.flags = flags
+        ev.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(ownerPID))
+        ev.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(targetWID))
+        ev.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(targetWID))
+        ev.setIntegerValueField(windowIDField, value: Int64(targetWID))
+        return ev
+    }
+
+    private func postDual(_ event: CGEvent, pid: pid_t) {
+        event.post(tap: .cgSessionEventTap)
+        usleep(10_000)
+        event.postToPid(pid)
+    }
+
+    /// Send a real left click to a visible status bar item using dual-post + HID fallback.
+    func clickVisibleStatusItem(windowID: CGWindowID, pid: pid_t, frame: CGRect, restoreCursor: Bool = true) {
+        let point = CGPoint(x: frame.midX, y: frame.midY)
         let savedCursor = CGEvent(source: nil)?.location
         if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
             move.post(tap: .cghidEventTap)
         }
         if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) {
+            down.setIntegerValueField(.mouseEventClickState, value: 1)
             down.post(tap: .cghidEventTap)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
             if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
+                up.setIntegerValueField(.mouseEventClickState, value: 1)
                 up.post(tap: .cghidEventTap)
             }
             if restoreCursor, let saved = savedCursor {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
                     CGWarpMouseCursorPosition(saved)
                 }
             }
         }
     }
 
-    /// Check whether a process currently has a visible menu / popup window open (layer > 25 or popup menu layer 101).
-    func hasVisibleMenuWindow(for pid: pid_t) -> Bool {
+    /// Snapshot all currently on-screen non-status-bar window IDs for a PID (used to detect newly opened menus/popovers).
+    func onScreenPopupWindowIDs(for pid: pid_t) -> Set<CGWindowID> {
+        guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var ids = Set<CGWindowID>()
+        for entry in rawList {
+            guard let ownerPID = entry[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid else { continue }
+            guard let layer = entry[kCGWindowLayer as String] as? Int, layer != 25 else { continue }
+            if let wid = entry[kCGWindowNumber as String] as? Int {
+                ids.insert(CGWindowID(wid))
+            }
+        }
+        return ids
+    }
+
+    /// Check whether a process currently has a visible menu / newly opened popup window open.
+    func hasVisiblePopupOrMenu(for pid: pid_t, baselineWindowIDs: Set<CGWindowID>) -> Bool {
         guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
         for entry in rawList {
             guard let ownerPID = entry[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid else { continue }
             guard let layer = entry[kCGWindowLayer as String] as? Int else { continue }
-            // NSMenu / popUpMenu uses layer 101; floating tray popovers use layer >= 3 and y < 120
             if layer >= 100 {
+                return true
+            }
+            if layer != 25, let wid = entry[kCGWindowNumber as String] as? Int, !baselineWindowIDs.contains(CGWindowID(wid)) {
                 return true
             }
         }

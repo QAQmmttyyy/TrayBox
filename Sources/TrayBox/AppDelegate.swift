@@ -11,7 +11,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var eventMonitor: Any?
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
-    private var restoreStatusItemTimer: Timer?
+    private var restoreTeleportTimer: Timer?
+    private var pendingReturnContext: TrayScanner.TeleportReturnContext?
     private var activeInlineMenu: NSMenu?
 
     private static weak var sharedInstance: AppDelegate?
@@ -42,21 +43,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         badgeTimer?.invalidate()
-        restoreStatusItemTimer?.invalidate()
+        restoreTeleportTimer?.invalidate()
+        if let ctx = pendingReturnContext {
+            pendingReturnContext = nil
+            TrayScanner.shared.restoreTeleportedItem(ctx)
+        }
         removeOutsideClickMonitor()
         unregisterGlobalHotKey()
     }
 
     // MARK: - Setup
 
-    private var savedPreferredPosition: Double?
     private let statusItemAutosaveName = "TrayBoxMainStatusItem"
     private var statusItemPosKey: String { "NSStatusItem Preferred Position \(statusItemAutosaveName)" }
 
     private func setupStatusItem() {
         if UserDefaults.standard.object(forKey: statusItemPosKey) == nil {
             // Place near the right side (next to Wi-Fi / Control Center) so TrayBox itself never hides behind the notch
-            UserDefaults.standard.set(savedPreferredPosition ?? 200.0, forKey: statusItemPosKey)
+            UserDefaults.standard.set(200.0, forKey: statusItemPosKey)
         }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -79,6 +83,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             },
             onActivateApp: { [weak self] item in
                 self?.activateItemApp(item)
+            },
+            onPinToVisible: { [weak self] item in
+                self?.pinItemToVisibleBar(item)
             },
             onRequestAccessibility: { [weak self] in
                 self?.openAccessibilitySettings()
@@ -192,21 +199,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
 
-        // Path 2: Dynamic mouseDown: tray app (e.g. FlyAgent / Tauri, FlClash, Lark, 搜狗输入法, Control Center).
+        // Path 2: Dynamic mouseDown: tray app (e.g. fresh Tauri/Electron apps, FlClash, Lark, 搜狗输入法, Control Center).
         closePopover()
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self else { return }
 
             if let live = TrayScanner.shared.liveStatusWindow(for: item), live.isOnScreen {
-                let targetPoint = CGPoint(x: live.frame.midX, y: live.frame.midY)
-                TrayScanner.shared.syntheticLeftClick(at: targetPoint, restoreCursor: false)
+                TrayScanner.shared.clickVisibleStatusItem(
+                    windowID: live.windowID,
+                    pid: item.pid,
+                    frame: live.frame,
+                    restoreCursor: false
+                )
                 return
             }
 
-            // Item is currently hidden behind the notch (onScreen == false).
-            // Temporarily hide TrayBox's own status item to free space so macOS slides the hidden icon back on-screen.
-            self.temporarilyHideStatusItemAndClick(item: item)
+            // Item is hidden behind the notch (even if 20+ icons are hidden!).
+            // Teleport it directly to the visible right side of the menu bar, click it, then restore its original slot.
+            self.teleportClickAndRestore(item: item)
+        }
+    }
+
+    private func pinItemToVisibleBar(_ item: TrayItem) {
+        TrayScanner.shared.teleportToVisibleRight(item: item) { [weak self] _, _ in
+            self?.viewModel.refresh()
+            self?.updateBadge()
         }
     }
 
@@ -268,61 +286,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func temporarilyHideStatusItemAndClick(item: TrayItem) {
-        restoreStatusItemTimer?.invalidate()
-        // Save preferred position, remove statusItem cleanly to free 100% of TrayBox's width on the menu bar
-        if let pos = UserDefaults.standard.object(forKey: statusItemPosKey) as? Double {
-            savedPreferredPosition = pos
+    private func teleportClickAndRestore(item: TrayItem) {
+        // Restore any previously teleported item first
+        if let prev = pendingReturnContext {
+            restoreTeleportTimer?.invalidate()
+            restoreTeleportTimer = nil
+            pendingReturnContext = nil
+            TrayScanner.shared.restoreTeleportedItem(prev)
         }
-        NSStatusBar.system.removeStatusItem(statusItem)
-        statusItem = nil
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
+        let baselineWindows = TrayScanner.shared.onScreenPopupWindowIDs(for: item.pid)
+
+        TrayScanner.shared.teleportToVisibleRight(item: item) { [weak self] returnCtx, latest in
             guard let self else { return }
-
-            if let live = TrayScanner.shared.liveStatusWindow(for: item), live.isOnScreen {
-                let targetPoint = CGPoint(x: live.frame.midX, y: live.frame.midY)
-                TrayScanner.shared.syntheticLeftClick(at: targetPoint, restoreCursor: false)
-                self.scheduleStatusItemRestore(watchingPID: item.pid)
-            } else {
-                // Still hidden behind notch even with TrayBox removed — restore immediately and open app window
-                self.restoreStatusItemAppearance()
+            guard let win = latest, win.isOnScreen else {
+                // Rare non-movable hidden item fallback: bring app window forward
                 TrayScanner.shared.activateApp(for: item)
+                return
             }
+
+            self.pendingReturnContext = returnCtx
+            TrayScanner.shared.clickVisibleStatusItem(
+                windowID: win.windowID,
+                pid: item.pid,
+                frame: win.frame,
+                restoreCursor: false
+            )
+            self.scheduleTeleportRestore(watchingPID: item.pid, baselineWindows: baselineWindows)
         }
     }
 
-    private func restoreStatusItemAppearance() {
-        restoreStatusItemTimer?.invalidate()
-        restoreStatusItemTimer = nil
-        if let pos = savedPreferredPosition {
-            UserDefaults.standard.set(pos, forKey: statusItemPosKey)
-        }
-        if statusItem == nil {
-            setupStatusItem()
-        }
-        updateBadge()
-    }
-
-    private func scheduleStatusItemRestore(watchingPID pid: pid_t) {
-        restoreStatusItemTimer?.invalidate()
+    private func scheduleTeleportRestore(watchingPID pid: pid_t, baselineWindows: Set<CGWindowID>) {
+        restoreTeleportTimer?.invalidate()
         let start = Date()
-        var sawMenuWindow = false
+        var sawPopup = false
 
-        restoreStatusItemTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] timer in
+        restoreTeleportTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] timer in
             guard let self else {
                 timer.invalidate()
                 return
             }
             let elapsed = Date().timeIntervalSince(start)
-            let menuOpen = TrayScanner.shared.hasVisibleMenuWindow(for: pid)
-            if menuOpen {
-                sawMenuWindow = true
+            let popupOpen = TrayScanner.shared.hasVisiblePopupOrMenu(for: pid, baselineWindowIDs: baselineWindows)
+            if popupOpen {
+                sawPopup = true
             }
-            // Restore once the opened menu closes, or after a brief grace window if it opened an app window instead
-            let shouldRestore = (sawMenuWindow && !menuOpen) || (!sawMenuWindow && elapsed >= 1.2) || elapsed >= 12.0
+            let shouldRestore = (sawPopup && !popupOpen) || (!sawPopup && elapsed >= 1.2) || elapsed >= 15.0
             if shouldRestore {
-                self.restoreStatusItemAppearance()
+                timer.invalidate()
+                self.restoreTeleportTimer = nil
+                if let ctx = self.pendingReturnContext {
+                    self.pendingReturnContext = nil
+                    TrayScanner.shared.restoreTeleportedItem(ctx) { [weak self] in
+                        self?.updateBadge()
+                    }
+                }
             }
         }
     }
@@ -346,7 +364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: - Badge Update
 
     private func updateBadge() {
-        guard restoreStatusItemTimer == nil, statusItem != nil else { return }
+        guard statusItem != nil else { return }
         if popover.isShown {
             viewModel.refresh()
             applyStatusButtonAppearance(hiddenCount: viewModel.scanResult.hiddenItems.count)

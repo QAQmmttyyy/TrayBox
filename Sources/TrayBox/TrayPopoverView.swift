@@ -100,6 +100,7 @@ struct TrayPopoverView: View {
     @ObservedObject var viewModel: TrayViewModel
     let onTriggerItem: (TrayItem) -> Void
     let onActivateApp: (TrayItem) -> Void
+    let onPinToVisible: (TrayItem) -> Void
     let onRequestAccessibility: () -> Void
     let onQuit: () -> Void
 
@@ -322,7 +323,8 @@ struct TrayPopoverView: View {
                             item: item,
                             highlighted: true,
                             onTap: { onTriggerItem(item) },
-                            onActivate: { onActivateApp(item) }
+                            onActivate: { onActivateApp(item) },
+                            onPinToVisible: { onPinToVisible(item) }
                         )
                     }
                 }
@@ -348,7 +350,8 @@ struct TrayPopoverView: View {
                             item: item,
                             highlighted: false,
                             onTap: { onTriggerItem(item) },
-                            onActivate: { onActivateApp(item) }
+                            onActivate: { onActivateApp(item) },
+                            onPinToVisible: nil
                         )
                     }
                 }
@@ -405,7 +408,8 @@ struct TrayPopoverView: View {
                                 item: item,
                                 highlighted: false,
                                 onTap: { onTriggerItem(item) },
-                                onActivate: { onActivateApp(item) }
+                                onActivate: { onActivateApp(item) },
+                                onPinToVisible: nil
                             )
                         }
                     }
@@ -472,6 +476,7 @@ private struct TrayItemCard: View {
     let highlighted: Bool
     let onTap: () -> Void
     let onActivate: () -> Void
+    let onPinToVisible: (() -> Void)?
 
     @State private var isHovered = false
 
@@ -534,6 +539,11 @@ private struct TrayItemCard: View {
         .contextMenu {
             Button("触发托盘菜单") {
                 onTap()
+            }
+            if let pin = onPinToVisible, item.isHidden && !item.isSystemItem {
+                Button("移到顶栏可见区") {
+                    pin()
+                }
             }
             if !item.isSystemItem {
                 Button("打开应用窗口") {
