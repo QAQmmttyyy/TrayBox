@@ -21,6 +21,7 @@ struct TrayItem: Identifiable {
 struct TrayScanResult {
     let items: [TrayItem]
     let isAccessibilityTrusted: Bool
+    let unresolvedSystemCount: Int
 
     var hiddenItems: [TrayItem] {
         items.filter { $0.isHidden }
@@ -32,6 +33,14 @@ struct TrayScanResult {
 
     var visibleSystemItems: [TrayItem] {
         items.filter { !$0.isHidden && $0.isSystemItem }
+    }
+
+    var totalSystemCount: Int {
+        visibleSystemItems.count + unresolvedSystemCount
+    }
+
+    var totalDisplayCount: Int {
+        items.count + unresolvedSystemCount
     }
 }
 
@@ -66,7 +75,12 @@ final class TrayScanner {
     func quickHiddenCount() -> Int {
         let windows = fetchStatusWindows()
         let notchRightX = mainScreenNotchRightEdgeX()
+        let trusted = AXIsProcessTrusted()
         return windows.filter { win in
+            let isControlCenter = (win.ownerName == "控制中心" || win.ownerName == "Control Center" || win.ownerName == "ControlCenter")
+            if !trusted && isControlCenter {
+                return false
+            }
             if systemOwnerNames.contains(win.ownerName) && !win.isOnScreen && win.frame.minX >= notchRightX {
                 return false
             }
@@ -87,6 +101,7 @@ final class TrayScanner {
         }
 
         var result: [TrayItem] = []
+        var unresolvedSystemCount = 0
 
         if trusted {
             // Query AXExtrasMenuBar for every PID that owns a status window
@@ -154,10 +169,16 @@ final class TrayScanner {
                 }
             }
         } else {
-            // Without Accessibility permission, still display discovered status windows so user sees what's hidden
+            // Without Accessibility permission, show all third-party items accurately;
+            // collapse Control Center sub-windows instead of repeating identical "控制中心" cards.
             for win in windows {
                 let isSystem = systemOwnerNames.contains(win.ownerName)
                 if isSystem && !win.isOnScreen && win.frame.minX >= notchRightX {
+                    continue
+                }
+                let isControlCenter = (win.ownerName == "控制中心" || win.ownerName == "Control Center" || win.ownerName == "ControlCenter")
+                if isControlCenter {
+                    unresolvedSystemCount += 1
                     continue
                 }
                 let hidden = isWindowHidden(win, notchRightX: notchRightX)
@@ -172,7 +193,11 @@ final class TrayScanner {
             return a.xPosition < b.xPosition
         }
 
-        return TrayScanResult(items: result, isAccessibilityTrusted: trusted)
+        return TrayScanResult(
+            items: result,
+            isAccessibilityTrusted: trusted,
+            unresolvedSystemCount: unresolvedSystemCount
+        )
     }
 
     /// Trigger the tray item's native menu via Accessibility (no Screen Recording).

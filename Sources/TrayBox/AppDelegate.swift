@@ -203,8 +203,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: - Badge Update
 
     private func updateBadge() {
-        let count = TrayScanner.shared.quickHiddenCount()
-        applyStatusButtonAppearance(hiddenCount: count)
+        if popover.isShown {
+            viewModel.refresh()
+            applyStatusButtonAppearance(hiddenCount: viewModel.scanResult.hiddenItems.count)
+        } else {
+            let count = TrayScanner.shared.quickHiddenCount()
+            applyStatusButtonAppearance(hiddenCount: count)
+        }
     }
 
     private func applyStatusButtonAppearance(hiddenCount: Int) {
