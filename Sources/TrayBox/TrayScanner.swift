@@ -3,6 +3,15 @@ import ApplicationServices
 import CoreGraphics
 import Darwin
 
+struct TrayMenuEntry {
+    let title: String
+    let isSeparator: Bool
+    let isEnabled: Bool
+    let markChar: String?
+    let axElement: AXUIElement
+    let children: [TrayMenuEntry]
+}
+
 struct TrayItem: Identifiable {
     let id: String
     let pid: pid_t
@@ -13,7 +22,9 @@ struct TrayItem: Identifiable {
     let icon: NSImage
     let isHidden: Bool
     let isSystemItem: Bool
+    let hasInlineMenu: Bool
     let xPosition: CGFloat
+    let frame: CGRect
     let axElement: AXUIElement?
     let appBundleURL: URL?
 }
@@ -200,16 +211,77 @@ final class TrayScanner {
         )
     }
 
-    /// Trigger the tray item's native menu via Accessibility (no Screen Recording).
-    @discardableResult
-    func trigger(item: TrayItem) -> Bool {
-        if let ax = item.axElement {
-            let pressErr = AXUIElementPerformAction(ax, kAXPressAction as CFString)
-            if pressErr == .success {
+    /// Read real native AXMenu entries exposed by this tray item (works even when hidden behind the notch!).
+    func inlineMenuEntries(for item: TrayItem) -> [TrayMenuEntry] {
+        guard let ax = item.axElement else { return [] }
+        return readMenuEntries(from: ax, depth: 0)
+    }
+
+    /// Execute AXPress on a background queue so synchronous NSMenu IPC never freezes TrayBox.
+    func performAXPressAsync(_ element: AXUIElement) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let err = AXUIElementPerformAction(element, kAXPressAction as CFString)
+            if err != .success {
+                _ = AXUIElementPerformAction(element, "AXShowMenu" as CFString)
+            }
+        }
+    }
+
+    /// Look up the item's live CG status-bar window bounds and on-screen status.
+    func liveStatusWindow(for item: TrayItem) -> (frame: CGRect, isOnScreen: Bool)? {
+        let windows = fetchStatusWindows().filter { $0.pid == item.pid }
+        if item.windowID != 0, let exact = windows.first(where: { $0.windowID == item.windowID }) {
+            return (exact.frame, exact.isOnScreen)
+        }
+        if let closest = windows.min(by: { abs($0.frame.minX - item.xPosition) < abs($1.frame.minX - item.xPosition) }) {
+            return (closest.frame, closest.isOnScreen)
+        }
+        return nil
+    }
+
+    /// Send a real left mouse click at a visible status-bar point (for dynamic mouseDown: apps like Tauri/Electron).
+    func syntheticLeftClick(at point: CGPoint, restoreCursor: Bool = true) {
+        let savedCursor = CGEvent(source: nil)?.location
+        if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+        if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) {
+            down.post(tap: .cghidEventTap)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
+            if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
+                up.post(tap: .cghidEventTap)
+            }
+            if restoreCursor, let saved = savedCursor {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    CGWarpMouseCursorPosition(saved)
+                }
+            }
+        }
+    }
+
+    /// Check whether a process currently has a visible menu / popup window open (layer > 25 or popup menu layer 101).
+    func hasVisibleMenuWindow(for pid: pid_t) -> Bool {
+        guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for entry in rawList {
+            guard let ownerPID = entry[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid else { continue }
+            guard let layer = entry[kCGWindowLayer as String] as? Int else { continue }
+            // NSMenu / popUpMenu uses layer 101; floating tray popovers use layer >= 3 and y < 120
+            if layer >= 100 {
                 return true
             }
-            let menuErr = AXUIElementPerformAction(ax, "AXShowMenu" as CFString)
-            if menuErr == .success {
+        }
+        return false
+    }
+
+    /// Trigger a fallback AXPress / app activation.
+    @discardableResult
+    func triggerFallback(item: TrayItem) -> Bool {
+        if let ax = item.axElement {
+            let err = AXUIElementPerformAction(ax, kAXPressAction as CFString)
+            if err == .success {
                 return true
             }
         }
@@ -332,6 +404,80 @@ final class TrayScanner {
         return ref as? String
     }
 
+    private func copyBoolAttr(_ element: AXUIElement, _ attr: CFString, default defaultValue: Bool) -> Bool {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr, &ref) == .success, let num = ref as? NSNumber else {
+            return defaultValue
+        }
+        return num.boolValue
+    }
+
+    private func hasAXMenuChild(_ element: AXUIElement) -> Bool {
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else {
+            return false
+        }
+        for child in children {
+            if copyStringAttr(child, kAXRoleAttribute as CFString) == (kAXMenuRole as String) {
+                var itemsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(child, kAXChildrenAttribute as CFString, &itemsRef) == .success,
+                   let items = itemsRef as? [AXUIElement], !items.isEmpty {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func readMenuEntries(from container: AXUIElement, depth: Int) -> [TrayMenuEntry] {
+        guard depth < 3 else { return [] }
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(container, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else {
+            return []
+        }
+
+        // Find the AXMenu child under this AXMenuBarItem or AXMenuItem
+        guard let menuEl = children.first(where: { copyStringAttr($0, kAXRoleAttribute as CFString) == (kAXMenuRole as String) }) else {
+            return []
+        }
+
+        var itemsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(menuEl, kAXChildrenAttribute as CFString, &itemsRef) == .success,
+              let menuItems = itemsRef as? [AXUIElement] else {
+            return []
+        }
+
+        var entries: [TrayMenuEntry] = []
+        for item in menuItems {
+            let title = copyStringAttr(item, kAXTitleAttribute as CFString) ?? ""
+            let enabled = copyBoolAttr(item, kAXEnabledAttribute as CFString, default: true)
+            let mark = copyStringAttr(item, kAXMenuItemMarkCharAttribute as CFString)
+            let subEntries = readMenuEntries(from: item, depth: depth + 1)
+            let isSeparator = title.isEmpty && subEntries.isEmpty
+
+            // Avoid consecutive or leading/trailing separators
+            if isSeparator && (entries.isEmpty || entries.last?.isSeparator == true) {
+                continue
+            }
+
+            entries.append(TrayMenuEntry(
+                title: title,
+                isSeparator: isSeparator,
+                isEnabled: enabled,
+                markChar: mark,
+                axElement: item,
+                children: subEntries
+            ))
+        }
+
+        if entries.last?.isSeparator == true {
+            entries.removeLast()
+        }
+        return entries
+    }
+
     private func makeItem(
         win: RawStatusWindow,
         ax: RawAXItem?,
@@ -383,6 +529,7 @@ final class TrayScanner {
             bundleURL: bundleURL
         )
 
+        let hasInline = ax.map { hasAXMenuChild($0.element) } ?? false
         let id = "\(win.pid)-\(win.windowID)-\(axID)-\(Int(win.frame.minX))"
         return TrayItem(
             id: id,
@@ -394,7 +541,9 @@ final class TrayScanner {
             icon: icon,
             isHidden: isHidden,
             isSystemItem: isSystem,
+            hasInlineMenu: hasInline,
             xPosition: win.frame.minX,
+            frame: win.frame,
             axElement: ax?.element,
             appBundleURL: bundleURL
         )

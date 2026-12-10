@@ -513,6 +513,12 @@ private struct TrayItemCard: View {
                 }
 
                 Spacer(minLength: 0)
+
+                if item.hasInlineMenu {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary.opacity(0.65))
+                }
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 8)
