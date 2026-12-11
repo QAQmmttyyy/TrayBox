@@ -11,6 +11,9 @@
     &nbsp;·&nbsp;
     <span>macOS 14+ (Apple Silicon &amp; Intel)</span>
   </p>
+  <p>
+    <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README_EN.md">English</a>
+  </p>
 </div>
 
 https://github.com/user-attachments/assets/bf463c80-de3c-4c7c-a2d5-f19ccb90f90f
@@ -60,11 +63,17 @@ TrayBox 换了一条更干净的路径：**完全不截屏、不录屏**，仅�
 
 ## 安装
 
-### 方式一：下载公证版安装包（推荐）
+### 方式一：Homebrew Cask（推荐）
+
+```bash
+brew install --cask QAQmmttyyy/tap/traybox
+```
+
+### 方式二：下载公证版安装包
 
 前往 [GitHub Releases](https://github.com/QAQmmttyyy/TrayBox/releases) 下载 `TrayBox-v0.2.0-universal.dmg`，拖入 **Applications** 即可直接打开（已通过 Apple Developer ID 签名与公证装订，零未知开发者警告）。
 
-### 方式二：源码编译
+### 方式三：源码编译
 
 ```bash
 git clone https://github.com/QAQmmttyyy/TrayBox.git
