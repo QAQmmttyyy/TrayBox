@@ -13,7 +13,7 @@
   </p>
 </div>
 
-https://github.com/user-attachments/assets/1054b1f5-94a4-4524-844a-f1ad4aeb7b3c
+https://github.com/user-attachments/assets/bf463c80-de3c-4c7c-a2d5-f19ccb90f90f
 
 <p align="center">
   <img src="docs/preview.png" alt="TrayBox Desktop Showcase" width="860" />
